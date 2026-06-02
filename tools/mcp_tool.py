@@ -1701,6 +1701,12 @@ class MCPServerTask:
         retries = 0
         initial_retries = 0
         backoff = 1.0
+        # Per-server cap on initial-connect retries (default preserves the
+        # module constant). Set ``connect_retries: 0`` in a server's config to
+        # fail fast on the first attempt with no retry storm.
+        max_initial_retries = _parse_int(
+            config.get("connect_retries"), _MAX_INITIAL_CONNECT_RETRIES
+        )
 
         while True:
             try:
@@ -1758,12 +1764,13 @@ class MCPServerTask:
                         return
 
                     initial_retries += 1
-                    if initial_retries > _MAX_INITIAL_CONNECT_RETRIES:
+                    if initial_retries > max_initial_retries:
                         logger.warning(
                             "MCP server '%s' failed initial connection after "
-                            "%d attempts, giving up: %s",
-                            self.name, _MAX_INITIAL_CONNECT_RETRIES, exc,
+                            "%d attempt(s), giving up: %s",
+                            self.name, initial_retries, exc,
                         )
+                        _record_connect_failure(self.name, str(exc))
                         self._error = exc
                         self._ready.set()
                         return
@@ -1772,7 +1779,7 @@ class MCPServerTask:
                         "MCP server '%s' initial connection failed "
                         "(attempt %d/%d), retrying in %.0fs: %s",
                         self.name, initial_retries,
-                        _MAX_INITIAL_CONNECT_RETRIES, backoff, exc,
+                        max_initial_retries, backoff, exc,
                     )
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, _MAX_BACKOFF_SECONDS)
@@ -3122,6 +3129,97 @@ def _parse_boolish(value: Any, default: bool = True) -> bool:
     return default
 
 
+def _parse_int(value: Any, default: int) -> int:
+    """Parse a non-negative int config value with safe fallback."""
+    if value is None:
+        return default
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        logger.warning("MCP config expected an int, got %r; using default=%s", value, default)
+        return default
+
+
+# ---------------------------------------------------------------------------
+# Cross-process connect-failure negative cache
+#
+# An HTTP MCP server that is down/over-quota would otherwise be re-attempted by
+# every short-lived agent process. Persisting a small failure marker lets new
+# processes skip a server that recently failed, for a per-server cooldown
+# window, instead of re-hammering it. Opt-in: cooldown defaults to 0 (disabled)
+# so behavior is unchanged unless a server sets ``connect_failure_cooldown``.
+# All best-effort: never raises into agent startup.
+# ---------------------------------------------------------------------------
+
+_DEFAULT_CONNECT_FAILURE_COOLDOWN = 0  # seconds; 0 = disabled (opt-in per server)
+
+
+def _connect_failures_path():
+    from hermes_constants import get_hermes_home
+    return get_hermes_home() / "state" / "mcp_connect_failures.json"
+
+
+def _read_connect_failures() -> dict:
+    try:
+        with open(_connect_failures_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_connect_failures(data: dict) -> None:
+    import tempfile
+    try:
+        path = _connect_failures_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".mcp_conn_fail_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, str(path))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except Exception as exc:
+        logger.debug("Failed to persist MCP connect failures: %s", exc)
+
+
+def _record_connect_failure(name: str, reason: str) -> None:
+    data = _read_connect_failures()
+    data[name] = {"failed_at": time.time(), "reason": (reason or "")[:200]}
+    _write_connect_failures(data)
+
+
+def _clear_connect_failure(name: str) -> None:
+    data = _read_connect_failures()
+    if name in data:
+        data.pop(name, None)
+        _write_connect_failures(data)
+
+
+def _connect_cooldown_remaining(name: str, cooldown: float) -> float:
+    """Seconds left before ``name`` may be re-attempted (0 if attemptable now)."""
+    if cooldown <= 0:
+        return 0.0
+    entry = _read_connect_failures().get(name)
+    if not isinstance(entry, dict):
+        return 0.0
+    try:
+        failed_at = float(entry.get("failed_at") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    age = time.time() - failed_at
+    if 0 <= age < cooldown:
+        return cooldown - age
+    return 0.0
+
+
 _UTILITY_CAPABILITY_METHODS = {
     "list_resources": "list_resources",
     "read_resource": "read_resource",
@@ -3352,6 +3450,9 @@ async def _discover_and_register_server(name: str, config: dict) -> List[str]:
     )
     with _lock:
         _servers[name] = server
+    # Success — drop any stale connect-failure marker so other processes
+    # resume normal connection immediately.
+    _clear_connect_failure(name)
 
     registered_names = _register_server_tools(name, server, config)
     server._registered_tool_names = list(registered_names)
@@ -3392,11 +3493,24 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
     # Only attempt servers that aren't already connected and are enabled
     # (enabled: false skips the server entirely without removing its config)
     with _lock:
-        new_servers = {
-            k: v
-            for k, v in servers.items()
-            if k not in _servers and _parse_boolish(v.get("enabled", True), default=True)
-        }
+        new_servers = {}
+        for k, v in servers.items():
+            if k in _servers or not _parse_boolish(v.get("enabled", True), default=True):
+                continue
+            # Skip a server that recently failed its initial connection,
+            # for its cooldown window (opt-in via connect_failure_cooldown).
+            cooldown = _parse_int(
+                v.get("connect_failure_cooldown"), _DEFAULT_CONNECT_FAILURE_COOLDOWN
+            )
+            remaining = _connect_cooldown_remaining(k, cooldown)
+            if remaining > 0:
+                logger.info(
+                    "MCP server '%s': skipping connection — recently failed "
+                    "(%ds left in cooldown). Will retry after cooldown.",
+                    k, int(remaining),
+                )
+                continue
+            new_servers[k] = v
         # Track which servers opt-in to parallel tool calls (idempotent).
         for srv_name, srv_cfg in servers.items():
             if _parse_boolish(srv_cfg.get("supports_parallel_tool_calls", False), default=False):
