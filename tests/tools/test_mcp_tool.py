@@ -530,6 +530,54 @@ class TestToolHandler:
         assert "error" in result
         assert "not connected" in result["error"]
 
+    def test_disconnected_configured_server_reconnects_on_demand(self):
+        import tools.mcp_tool as mcp_mod
+        from tools.mcp_tool import _make_tool_handler, _servers
+
+        stale_server = MagicMock()
+        stale_server.session = None
+        stale_server.shutdown = AsyncMock()
+        _servers["test_srv"] = stale_server
+
+        mock_session = MagicMock()
+        mock_session.call_tool = AsyncMock(
+            return_value=_make_call_result("reconnected", is_error=False)
+        )
+        fresh_server = _make_mock_server("test_srv", session=mock_session)
+
+        async def fake_discover(name, config):
+            assert name == "test_srv"
+            assert config == {"url": "https://example.test/mcp", "connect_timeout": "120"}
+            _servers[name] = fresh_server
+            return ["mcp_test_srv_greet"]
+
+        run_timeouts = []
+
+        def fake_run(coro_or_factory, timeout=30):
+            run_timeouts.append(timeout)
+            coro = coro_or_factory() if callable(coro_or_factory) else coro_or_factory
+            return asyncio.run(coro)  # type: ignore[arg-type]
+
+        try:
+            handler = _make_tool_handler("test_srv", "greet", 120)
+            with patch("tools.mcp_tool._load_mcp_config", return_value={
+                "test_srv": {"url": "https://example.test/mcp", "connect_timeout": "120"},
+            }), patch("tools.mcp_tool._ensure_mcp_loop"), patch(
+                "tools.mcp_tool._run_on_mcp_loop", side_effect=fake_run
+            ), patch(
+                "tools.mcp_tool._discover_and_register_server", side_effect=fake_discover
+            ):
+                result = json.loads(handler({"name": "world"}))
+
+            assert result["result"] == "reconnected"
+            assert run_timeouts == [135, 120]
+            stale_server.shutdown.assert_awaited_once()
+            mock_session.call_tool.assert_called_once_with("greet", arguments={"name": "world"})
+            assert _servers["test_srv"] is fresh_server
+        finally:
+            _servers.pop("test_srv", None)
+            mcp_mod._mcp_reconnect_locks.pop("test_srv", None)
+
     def test_exception_during_call(self):
         from tools.mcp_tool import _make_tool_handler, _servers
 

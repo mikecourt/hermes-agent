@@ -599,6 +599,20 @@ See also:
 - [Use MCP with Hermes](/guides/use-mcp-with-hermes)
 - [MCP Config Reference](/reference/mcp-config-reference)
 
+#### MCP server is configured but tool calls say "not connected"
+
+**Cause:** The active Hermes runtime lost a previously discovered MCP connection after startup. The server may still be configured correctly, and `hermes mcp test <name>` may still pass from a fresh CLI process.
+
+**Solution:**
+- First verify the configured server from a fresh process:
+
+```bash
+hermes --profile <profile> mcp test <server-name>
+```
+
+- If the test passes but an already-running agent says `MCP server '<name>' is not connected`, ask the session to retry the tool call once. Hermes reconnects configured, enabled MCP servers on demand before returning the stale "not connected" error.
+- If the retry still fails, inspect `~/.hermes/profiles/<profile>/logs/errors.log` and `~/.hermes/profiles/<profile>/logs/mcp-stderr.log`, then use `/reload-mcp` or restart the affected gateway/API process.
+
 #### MCP timeout errors
 
 **Cause:** The MCP server is taking too long to respond, or it crashed during execution.

@@ -2253,6 +2253,11 @@ _parallel_safe_servers: set = set()
 # guessing.
 _mcp_tool_server_names: Dict[str, str] = {}
 
+# Per-server sync locks for on-demand reconnects from tool handlers. These sit
+# outside the asyncio MCP loop because handlers are synchronous and can be
+# invoked concurrently by multiple agent/tool-executor threads.
+_mcp_reconnect_locks: Dict[str, threading.Lock] = {}
+
 # Dedicated event loop running in a background daemon thread.
 _mcp_loop: Optional[asyncio.AbstractEventLoop] = None
 _mcp_thread: Optional[threading.Thread] = None
@@ -2511,8 +2516,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 }, ensure_ascii=False)
             # Cooldown elapsed → fall through as a half-open probe.
 
-        with _lock:
-            server = _servers.get(server_name)
+        server = _get_connected_server_or_reconnect(server_name)
         if not server or not server.session:
             _bump_server_error(server_name)
             return json.dumps({
@@ -2625,8 +2629,7 @@ def _make_list_resources_handler(server_name: str, tool_timeout: float):
     """Return a sync handler that lists resources from an MCP server."""
 
     def _handler(args: dict, **kwargs) -> str:
-        with _lock:
-            server = _servers.get(server_name)
+        server = _get_connected_server_or_reconnect(server_name)
         if not server or not server.session:
             return json.dumps({
                 "error": f"MCP server '{server_name}' is not connected"
@@ -2685,8 +2688,7 @@ def _make_read_resource_handler(server_name: str, tool_timeout: float):
     def _handler(args: dict, **kwargs) -> str:
         from tools.registry import tool_error
 
-        with _lock:
-            server = _servers.get(server_name)
+        server = _get_connected_server_or_reconnect(server_name)
         if not server or not server.session:
             return json.dumps({
                 "error": f"MCP server '{server_name}' is not connected"
@@ -2743,8 +2745,7 @@ def _make_list_prompts_handler(server_name: str, tool_timeout: float):
     """Return a sync handler that lists prompts from an MCP server."""
 
     def _handler(args: dict, **kwargs) -> str:
-        with _lock:
-            server = _servers.get(server_name)
+        server = _get_connected_server_or_reconnect(server_name)
         if not server or not server.session:
             return json.dumps({
                 "error": f"MCP server '{server_name}' is not connected"
@@ -2808,8 +2809,7 @@ def _make_get_prompt_handler(server_name: str, tool_timeout: float):
     def _handler(args: dict, **kwargs) -> str:
         from tools.registry import tool_error
 
-        with _lock:
-            server = _servers.get(server_name)
+        server = _get_connected_server_or_reconnect(server_name)
         if not server or not server.session:
             return json.dumps({
                 "error": f"MCP server '{server_name}' is not connected"
@@ -3464,6 +3464,67 @@ async def _discover_and_register_server(name: str, config: dict) -> List[str]:
         ", ".join(registered_names),
     )
     return registered_names
+
+
+async def _reconnect_configured_server(name: str, config: dict, old_server: Optional[MCPServerTask]) -> MCPServerTask:
+    """Replace a disconnected configured server with a fresh connection."""
+    if old_server is not None:
+        with _lock:
+            if _servers.get(name) is old_server:
+                _servers.pop(name, None)
+        try:
+            await old_server.shutdown()
+        except Exception:
+            logger.debug("MCP server '%s': ignoring stale-session shutdown failure", name, exc_info=True)
+
+    await _discover_and_register_server(name, config)
+    with _lock:
+        server = _servers.get(name)
+    if not server or not server.session:
+        raise RuntimeError(f"MCP server '{name}' reconnect did not produce a live session")
+    _reset_server_error(name)
+    return server
+
+
+def _get_connected_server_or_reconnect(server_name: str) -> Optional[MCPServerTask]:
+    """Return a live MCP server, reconnecting once if config still enables it."""
+    with _lock:
+        server = _servers.get(server_name)
+        if server and server.session:
+            return server
+        reconnect_lock = _mcp_reconnect_locks.setdefault(server_name, threading.Lock())
+
+    with reconnect_lock:
+        # Another thread may have repaired the connection while we waited.
+        with _lock:
+            server = _servers.get(server_name)
+            if server and server.session:
+                return server
+
+        configured = _load_mcp_config()
+        cfg = configured.get(server_name)
+        if not cfg or not _parse_boolish(cfg.get("enabled", True), default=True):
+            return None
+
+        logger.info(
+            "MCP server '%s' is disconnected; attempting on-demand reconnect",
+            server_name,
+        )
+        _ensure_mcp_loop()
+        try:
+            connect_timeout = _parse_int(
+                cfg.get("connect_timeout"), _DEFAULT_CONNECT_TIMEOUT
+            )
+            return _run_on_mcp_loop(
+                lambda: _reconnect_configured_server(server_name, cfg, server),
+                timeout=connect_timeout + 15,
+            )
+        except Exception as exc:
+            logger.warning(
+                "MCP server '%s' on-demand reconnect failed: %s",
+                server_name, _format_connect_error(exc),
+            )
+            return None
 
 
 # ---------------------------------------------------------------------------
