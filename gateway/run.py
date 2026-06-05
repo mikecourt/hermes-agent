@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import re
+import resource
 import shlex
 import sys
 import signal
@@ -19134,20 +19135,61 @@ def _start_cron_ticker(stop_event: threading.Event, adapters=None, loop=None, in
     logger.info("Cron ticker stopped")
 
 
+def _raise_fd_limit(target: int = 10240) -> None:
+    """Bump the soft RLIMIT_NOFILE toward `target` (capped by the hard limit).
+
+    macOS launches processes with a soft NOFILE limit of 256 (see
+    `launchctl limit maxfiles`).  A long-running gateway opens many more than
+    that — MCP stdio pipes, per-profile SQLite WAL connections, platform
+    sockets, and the per-tick auxiliary httpx transports that slowly leak
+    until shutdown (#14210).  At 256 the process eventually fails to open
+    even `auth.json`, which surfaces to users as "Provider authentication
+    failed".  Raising the soft limit pushes that wall ~40x further out.
+
+    Best-effort: macOS may reject a soft limit above kern.maxfilesperproc
+    even when the hard limit is RLIM_INFINITY, so we back off until a
+    setrlimit call succeeds.
+    """
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (ValueError, OSError) as e:
+        logger.debug("Could not read RLIMIT_NOFILE: %s", e)
+        return
+    if soft >= target:
+        return
+    desired = target if hard == resource.RLIM_INFINITY else min(target, hard)
+    for candidate in (desired, 8192, 4096, 2048):
+        if candidate <= soft:
+            break
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (candidate, hard))
+            logger.info(
+                "Raised RLIMIT_NOFILE soft limit %d -> %d (hard=%s)",
+                soft, candidate, "inf" if hard == resource.RLIM_INFINITY else hard,
+            )
+            return
+        except (ValueError, OSError):
+            continue
+    logger.warning("Could not raise RLIMIT_NOFILE above %d; gateway may hit EMFILE", soft)
+
+
 async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False, verbosity: Optional[int] = 0) -> bool:
     """
     Start the gateway and run until interrupted.
-    
+
     This is the main entry point for running the gateway.
     Returns True if the gateway ran successfully, False if it failed to start.
     A False return causes a non-zero exit code so systemd can auto-restart.
-    
+
     Args:
         config: Optional gateway configuration override.
         replace: If True, kill any existing gateway instance before starting.
                  Useful for systemd services to avoid restart-loop deadlocks
                  when the previous process hasn't fully exited yet.
     """
+    # Raise the FD ceiling before anything opens files (#14210).
+    _raise_fd_limit()
+
     # ── Duplicate-instance guard ──────────────────────────────────────
     # Prevent two gateways from running under the same HERMES_HOME.
     # The PID file is scoped to HERMES_HOME, so future multi-profile
