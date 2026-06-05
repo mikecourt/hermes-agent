@@ -1248,6 +1248,17 @@ def _validate_gateway_config(config: "GatewayConfig") -> None:
 def _apply_env_overrides(config: GatewayConfig) -> None:
     """Apply environment variable overrides to config."""
 
+    # Capture platforms the user explicitly disabled (``enabled: false`` written
+    # in config, flagged by the ``_enabled_explicit`` marker) BEFORE any branch
+    # below pops that marker or auto-enables on a detected credential. A token
+    # pulled from env / Bitwarden must not silently re-enable a platform the
+    # user deliberately turned off, so we re-assert the disable at the end.
+    _explicitly_disabled = {
+        plat
+        for plat, pc in config.platforms.items()
+        if not pc.enabled and bool((pc.extra or {}).get("_enabled_explicit"))
+    }
+
     def _enable_from_env(platform: Platform) -> PlatformConfig:
         if platform not in config.platforms:
             config.platforms[platform] = PlatformConfig(enabled=True)
@@ -1957,6 +1968,19 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
                     )
     except Exception as e:
         logger.debug("Plugin platform enable pass failed: %s", e)
+
+    # Re-assert deliberate disables: a credential auto-enable above must never
+    # override an explicit ``enabled: false``. (Honors the symmetric case to
+    # the explicit-enable the loops already preserve.)
+    for plat in _explicitly_disabled:
+        pc = config.platforms.get(plat)
+        if pc is not None and pc.enabled:
+            pc.enabled = False
+            logger.debug(
+                "Platform '%s' explicitly disabled in config — overriding "
+                "credential-based auto-enable",
+                getattr(plat, "value", plat),
+            )
 
     for platform_config in config.platforms.values():
         platform_config.extra.pop("_enabled_explicit", None)
