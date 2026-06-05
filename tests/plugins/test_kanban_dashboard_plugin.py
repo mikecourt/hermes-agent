@@ -2141,6 +2141,27 @@ def test_dashboard_requests_default_board_explicitly():
     assert "}, [loadBoardList, switchBoard, board]);" in dist
 
 
+def test_dashboard_delete_requests_include_selected_board():
+    """Task deletes must include the dashboard-selected board slug.
+
+    Without ``withBoard(..., board)``, deleting from a non-default board hits
+    the server-side current board and returns ``task <id> not found``.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    dist = (repo_root / "plugins" / "kanban" / "dashboard" / "dist" / "index.js").read_text()
+
+    assert (
+        "SDK.fetchJSON(withBoard(`${API}/tasks/${encodeURIComponent(taskId)}`, board)"
+        in dist
+    )
+    assert (
+        "SDK.fetchJSON(withBoard(`${API}/tasks/${encodeURIComponent(id)}`, board), { method: \"DELETE\" })"
+        in dist
+    )
+    assert "SDK.fetchJSON(`${API}/tasks/${encodeURIComponent(taskId)}`" not in dist
+    assert "SDK.fetchJSON(`${API}/tasks/${encodeURIComponent(id)}`" not in dist
+
+
 def test_dashboard_search_includes_body_and_result():
     """Client-side search must match body, result, latest_summary, and summary
     so full card contents are findable."""
